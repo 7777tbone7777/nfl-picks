@@ -1937,7 +1937,29 @@ async def handle_pick(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
             pick.selected_team = team
         db.session.commit()
 
-    await query.edit_message_text(f"✅ You picked {team}")
+        from sqlalchemy import text as _text
+
+        line = db.session.execute(
+            _text("SELECT favorite_team, spread_pts FROM games WHERE id = :id"),
+            {"id": game_id},
+        ).mappings().first()
+        spread = _picked_spread_label(team, line["favorite_team"], line["spread_pts"])
+
+    # Telegram shows an edited message with the time it was first sent, which
+    # is when the game card went out, not when the pick was made.
+    picked = f"{team} {spread}" if spread else team
+    await query.edit_message_text(f"✅ You picked {picked}\n🕒 {_pt(now_naive)}")
+
+
+def _picked_spread_label(team: str, favorite_team: str | None, spread_pts) -> str:
+    """The line from the picked team's side, e.g. '-3.5', '+3.5', 'PK'; '' if none."""
+    if not favorite_team or spread_pts is None:
+        return ""
+    s = abs(float(spread_pts))
+    if s == 0:
+        return "PK"
+    is_fav = team.strip().lower() == favorite_team.strip().lower()
+    return f"{'-' if is_fav else '+'}{s:g}"
 
 
 async def deletepicks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
