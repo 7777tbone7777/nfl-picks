@@ -2944,9 +2944,39 @@ def _send_message(
     if reply_markup is not None:
         data["reply_markup"] = reply_markup if isinstance(reply_markup, str) else json.dumps(reply_markup)
 
-    with httpx.Client(timeout=20) as client:
-        resp = client.post(url, data=data)
-        resp.raise_for_status()
+    # Telegram rate-limits bursts (HTTP 429 with retry_after). Without a retry,
+    # one rejected card aborted the whole weekly send for everyone after it.
+    import time
+
+    last_err = "unknown error"
+    for attempt in range(4):
+        try:
+            with httpx.Client(timeout=20) as client:
+                resp = client.post(url, data=data)
+        except httpx.TransportError as e:
+            last_err = f"{type(e).__name__}: {e}"
+            time.sleep(2**attempt)
+            continue
+        if resp.status_code == 429:
+            try:
+                wait = int(resp.json().get("parameters", {}).get("retry_after", 1))
+            except Exception:
+                wait = 1
+            last_err = f"429 rate limited (retry_after={wait}s)"
+            time.sleep(min(wait, 60) + 0.5)
+            continue
+        if resp.status_code >= 500:
+            last_err = f"HTTP {resp.status_code}"
+            time.sleep(2**attempt)
+            continue
+        if resp.status_code >= 400:
+            try:
+                desc = resp.json().get("description", "")
+            except Exception:
+                desc = resp.text[:200]
+            raise RuntimeError(f"HTTP {resp.status_code}: {desc}")
+        return (resp.json().get("result") or {}).get("message_id")
+    raise RuntimeError(f"gave up after 4 attempts: {last_err}")
 
 
 def _spread_label(game) -> str:
@@ -3016,77 +3046,132 @@ def _pt(dt_like, tzname: str = "America/Los_Angeles") -> str:
     # Use PT as a stable label (DST becomes PDT/PST automatically, label stays PT)
     return local.strftime("%a %m/%d %I:%M %p PT")
 
-def send_week_games(week_number: int, season_year: int) -> int:
+def _send_game_cards(
+    week_number: int, season_year: int, participant_ids: list[int] | None = None
+) -> list[dict]:
     """
-    Broadcast UNPICKED games for a week to all participants with telegram_chat_id.
-    Always includes favorite/spread (expects DB to have favorite_team, spread_pts).
-    Returns number of messages sent.
+    Send each linked participant a card for every game they haven't picked.
+    A failed card is recorded and skipped; the rest of the send continues.
+    Every card is logged to reminders (kind='game_card') with its status.
+
+    Returns one dict per participant: {name, games, sent, failed: [matchup, ...]}.
     """
     from sqlalchemy import text as T
     from models import db
     from flask_app import create_app
 
-    def _build_text(g: dict) -> str:
-        when = _pt(g.get("game_time"))
-        return (
-            f"{g['away_team']} @ {g['home_team']}\n"
-            f"{when}\n"
-            f"{_spread_label(g)}"
-        )
-
-    def _kb_for(g: dict) -> dict:
-        return {
-            "inline_keyboard": [
-                [{"text": g["away_team"], "callback_data": f"pick:{g['id']}:{g['away_team']}"}],
-                [{"text": g["home_team"], "callback_data": f"pick:{g['id']}:{g['home_team']}"}],
-            ]
-        }
-
-    sent_total = 0
+    results: list[dict] = []
     app = create_app()
     with app.app_context():
+        week_id = db.session.execute(
+            T("SELECT id FROM weeks WHERE season_year = :y AND week_number = :w"),
+            {"y": season_year, "w": week_number},
+        ).scalar()
+        if week_id is None:
+            return results
 
-        people = (
-            db.session.execute(
-                T("""
-                   SELECT id, name, telegram_chat_id
-                     FROM participants
-                    WHERE telegram_chat_id IS NOT NULL
-                """)
-            ).mappings().all()
-        )
+        people = db.session.execute(
+            T("""
+                SELECT id, name, telegram_chat_id
+                  FROM participants
+                 WHERE telegram_chat_id IS NOT NULL
+                   AND (CAST(:ids AS integer[]) IS NULL OR id = ANY(CAST(:ids AS integer[])))
+              ORDER BY id
+            """),
+            {"ids": participant_ids},
+        ).mappings().all()
 
         for u in people:
-            # NOTE the REQUIRED aliases below so _spread_label() works.
-            rows = (
+            games = db.session.execute(
+                T("""
+                    SELECT g.id, g.away_team, g.home_team, g.game_time,
+                           g.favorite_team AS favorite_team,
+                           g.spread_pts    AS spread_pts
+                      FROM games g
+                 LEFT JOIN picks p
+                        ON p.game_id = g.id
+                       AND p.participant_id = :pid
+                     WHERE g.week_id = :wid
+                       AND (p.id IS NULL OR p.selected_team IS NULL)
+                  ORDER BY g.game_time NULLS LAST, g.id
+                """),
+                {"pid": u["id"], "wid": week_id},
+            ).mappings().all()
+
+            res = {"name": u["name"], "games": len(games), "sent": 0, "failed": []}
+            for g in games:
+                matchup = f"{g['away_team']} @ {g['home_team']}"
+                text = f"{matchup}\n{_pt(g['game_time'])}\n{_spread_label(g)}"
+                kb = {
+                    "inline_keyboard": [
+                        [{"text": g["away_team"], "callback_data": f"pick:{g['id']}:{g['away_team']}"}],
+                        [{"text": g["home_team"], "callback_data": f"pick:{g['id']}:{g['home_team']}"}],
+                    ]
+                }
+                status, message_id, details = "sent", None, f"game_id={g['id']}"
+                try:
+                    message_id = _send_message(str(u["telegram_chat_id"]), text, reply_markup=kb)
+                    res["sent"] += 1
+                except Exception as e:
+                    status = "failed"
+                    details += f" error={e}"[:500]
+                    res["failed"].append(matchup)
+                    logger.warning("game card failed: %s game %s: %s", u["name"], g["id"], e)
+
                 db.session.execute(
                     T("""
-                        SELECT
-                            g.id,
-                            g.away_team,
-                            g.home_team,
-                            g.game_time,
-                            g.favorite_team AS favorite_team,
-                            g.spread_pts     AS spread_pts
-                        FROM games g
-                        JOIN weeks w ON w.id = g.week_id
-                   LEFT JOIN picks p
-                          ON p.game_id = g.id
-                         AND p.participant_id = :pid
-                       WHERE w.season_year = :y
-                         AND w.week_number = :w
-                         AND (p.id IS NULL OR p.selected_team IS NULL)
-                    ORDER BY g.game_time NULLS LAST, g.id
+                        INSERT INTO reminders
+                            (week_id, participant_id, kind, channel, message_sid, status, details, sent_at)
+                        VALUES
+                            (:wid, :pid, 'game_card', 'telegram', :sid, :status, :details, :at)
                     """),
-                    {"pid": u["id"], "y": season_year, "w": week_number},
-                ).mappings().all()
-            )
+                    {
+                        "wid": week_id,
+                        "pid": u["id"],
+                        "sid": str(message_id) if message_id else None,
+                        "status": status,
+                        "details": details,
+                        "at": datetime.now(timezone.utc).replace(tzinfo=None),
+                    },
+                )
+                db.session.commit()
+            results.append(res)
+    return results
 
-            for g in rows:
-                _send_message(str(u["telegram_chat_id"]), _build_text(g), reply_markup=_kb_for(g))
-                sent_total += 1
 
-    return sent_total
+def _format_card_report(week_number: int, season_year: int, results: list[dict]) -> str:
+    sent = sum(r["sent"] for r in results)
+    failed = sum(len(r["failed"]) for r in results)
+    lines = [f"📬 Week {week_number} ({season_year}) cards: {sent} sent, {failed} failed"]
+    for r in results:
+        icon = "⚠️" if r["failed"] else "✅"
+        lines.append(f"{icon} {r['name']}: {r['sent']}/{r['games']}")
+        lines.extend(f"    ✗ {m}" for m in r["failed"])
+    if not results:
+        lines.append("No linked participants, or the week doesn't exist.")
+    if failed:
+        lines.append(f"Resend with /sendweek {week_number} <name>.")
+    return "\n".join(lines)
+
+
+def _notify_admins_sync(text: str) -> None:
+    for admin_id in ADMIN_IDS:
+        try:
+            _send_message(str(admin_id), text)
+        except Exception as e:
+            logger.warning("could not send report to admin %s: %s", admin_id, e)
+
+
+def send_week_games(week_number: int, season_year: int, notify_admins: bool = True) -> int:
+    """
+    Broadcast UNPICKED games for a week to all participants with telegram_chat_id,
+    then send the admins a per-participant delivery report.
+    Returns number of cards delivered.
+    """
+    results = _send_game_cards(week_number, season_year)
+    if notify_admins:
+        _notify_admins_sync(_format_card_report(week_number, season_year, results))
+    return sum(r["sent"] for r in results)
 
 
 async def sendweek_command(update, context):
@@ -3129,43 +3214,6 @@ async def sendweek_command(update, context):
             ).mappings().first()
         )
         return dict(row) if row else None
-
-    def _send_to_one(participant_id: int, chat_id: str, season_year: int) -> int:
-        rows = (
-            db.session.execute(
-                T("""
-                SELECT g.id, g.away_team, g.home_team, g.game_time,
-                       g.favorite_team, g.spread_pts
-                  FROM games g
-                  JOIN weeks w ON w.id = g.week_id
-             LEFT JOIN picks p
-                    ON p.game_id = g.id
-                   AND p.participant_id = :pid
-                 WHERE w.season_year = :y
-                   AND w.week_number = :w
-                   AND (p.id IS NULL OR p.selected_team IS NULL)
-              ORDER BY g.game_time NULLS LAST, g.id
-                """),
-                {"pid": participant_id, "y": season_year, "w": week_number},
-            ).mappings().all()
-        )
-
-        sent = 0
-        for g in rows:
-            kb = {
-                "inline_keyboard": [
-                    [{"text": g["away_team"], "callback_data": f"pick:{g['id']}:{g['away_team']}"}],
-                    [{"text": g["home_team"], "callback_data": f"pick:{g['id']}:{g['home_team']}"}],
-                ]
-            }
-            text = (
-                f"{g['away_team']} @ {g['home_team']}\n"
-                f"{_pt(g['game_time'])}\n"
-                f"{_spread_label(g)}"
-            )
-            _send_message(str(chat_id), text, reply_markup=kb)
-            sent += 1
-        return sent
 
     # targeted (dry/me/name)
     if target.lower() in ("dry", "me") or target.lower() not in ("all",):
@@ -3220,8 +3268,12 @@ async def sendweek_command(update, context):
                 if not person:
                     await update.message.reply_text("You're not linked yet. Send /start first.")
                     return
-                sent = _send_to_one(person["id"], person["telegram_chat_id"], season_year)
-                await update.message.reply_text(f"✅ Sent {sent} unpicked game(s) for Week {week_number} to you.")
+                results = await asyncio.to_thread(
+                    _send_game_cards, week_number, season_year, [person["id"]]
+                )
+                await update.message.reply_text(
+                    _format_card_report(week_number, season_year, results)
+                )
                 return
 
             # by name
@@ -3240,12 +3292,14 @@ async def sendweek_command(update, context):
                     f"Participant '{name}' has no Telegram chat linked. Ask them to /start."
                 )
                 return
-            sent = _send_to_one(person["id"], person["telegram_chat_id"], season_year)
-            await update.message.reply_text(f"✅ Sent {sent} unpicked game(s) for Week {week_number} to {person['name']}.")
+            results = await asyncio.to_thread(
+                _send_game_cards, week_number, season_year, [person["id"]]
+            )
+            await update.message.reply_text(_format_card_report(week_number, season_year, results))
             return
 
     # broadcast to all
-    async def _do_broadcast():
+    def _do_broadcast():
         app = create_app()
         with app.app_context():
             yr = db.session.execute(
@@ -3257,15 +3311,15 @@ async def sendweek_command(update, context):
                 """),
                 {"w": week_number},
             ).scalar()
-            if yr is None:
-                return
-            send_week_games(week_number=week_number, season_year=int(yr))
+        if yr is None:
+            return f"Week {week_number} not found."
+        return _format_card_report(week_number, int(yr), _send_game_cards(week_number, int(yr)))
 
     if update.message:
         await update.message.reply_text(f"Sending Week {week_number} to all registered participants…")
-    await asyncio.to_thread(_do_broadcast)
+    report = await asyncio.to_thread(_do_broadcast)
     if update.message:
-        await update.message.reply_text("✅ Done.")
+        await update.message.reply_text(report)
 
 
 # =========================================================================
