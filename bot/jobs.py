@@ -1921,7 +1921,11 @@ async def handle_pick(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
         # without this anyone could scroll back and tap a different team during
         # a game, or after it finished knowing the result.
         now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
-        if game.game_time is not None and game.game_time <= now_naive:
+        if (
+            game.game_time is not None
+            and game.game_time <= now_naive
+            and (participant.id, game_id) not in _pick_lock_exemptions()
+        ):
             held = pick.selected_team if pick else None
             standing = f"Your pick stays: {held}" if held else "You had no pick for this game."
             await query.edit_message_text(
@@ -1949,6 +1953,21 @@ async def handle_pick(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     # is when the game card went out, not when the pick was made.
     picked = f"{team} {spread}" if spread else team
     await query.edit_message_text(f"✅ You picked {picked}\n🕒 {_pt(now_naive)}")
+
+
+def _pick_lock_exemptions() -> set[tuple[int, int]]:
+    """Admin override for the kickoff lock, from PICK_LOCK_EXEMPT.
+
+    Format: comma-separated participant_id:game_id pairs, e.g. "2:1328,2:1329".
+    Use it when a player never received a game card. Remove the config var to
+    restore the lock.
+    """
+    pairs = set()
+    for item in os.getenv("PICK_LOCK_EXEMPT", "").split(","):
+        pid, sep, gid = item.strip().partition(":")
+        if sep and pid.isdigit() and gid.isdigit():
+            pairs.add((int(pid), int(gid)))
+    return pairs
 
 
 def _picked_spread_label(team: str, favorite_team: str | None, spread_pts) -> str:
